@@ -32,9 +32,13 @@ runs:
   using: composite
   steps:
     - name: Fetch upstream version tags
-      uses: ./.github/actions/fetch-version-tags
-      with:
-        workingDirectory: ${{ inputs.workingDirectory }}
+      if: github.repository_owner != 'obsproject'
+      shell: bash
+      working-directory: ${{ inputs.workingDirectory }}
+      run: |
+        if ! git describe --tags --abbrev=0 >/dev/null 2>&1; then
+          git fetch --tags --no-recurse-submodules https://github.com/obsproject/obs-studio.git
+        fi
 
     - name: Run macOS Build
       if: runner.os == 'macOS'
