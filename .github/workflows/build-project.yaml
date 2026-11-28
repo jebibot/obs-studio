@@ -338,6 +338,9 @@ jobs:
 
           echo "cacheKey=${cache_key}" >> $GITHUB_OUTPUT
 
+      - name: Fetch upstream version tags
+        uses: ./.github/actions/fetch-version-tags
+
       - name: Validate Flatpak manifest
         uses: ./.github/actions/flatpak-builder-lint
         with:
