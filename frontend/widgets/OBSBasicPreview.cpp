@@ -3,6 +3,10 @@
 #include <utility/display-helpers.hpp>
 #include <widgets/OBSBasic.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 #include "moc_OBSBasicPreview.cpp"
 
 #define HANDLE_RADIUS 4.0f
@@ -561,6 +565,52 @@ void OBSBasicPreview::GetStretchHandleData(const vec2 &pos, bool ignoreGroup)
 	}
 }
 
+void OBSBasicPreview::BeginBrowserResize(const vec2 &pos)
+{
+	obs_source_t *source = obs_sceneitem_get_source(stretchItem);
+	const char *id = obs_source_get_unversioned_id(source);
+	if (!id || strcmp(id, "browser_source") != 0 || obs_sceneitem_locked(stretchItem)) {
+		return;
+	}
+
+	OBSProperties properties(obs_get_source_properties(obs_source_get_id(source)));
+	if (!properties) {
+		return;
+	}
+	obs_property_t *width = obs_properties_get(properties, "width");
+	obs_property_t *height = obs_properties_get(properties, "height");
+	if (!width || !height || obs_property_get_type(width) != OBS_PROPERTY_INT ||
+	    obs_property_get_type(height) != OBS_PROPERTY_INT) {
+		return;
+	}
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	BrowserResize resize = {
+		source,
+		{obs_data_get_int(settings, "width"), obs_property_int_min(width), obs_property_int_max(width)},
+		{obs_data_get_int(settings, "height"), obs_property_int_min(height), obs_property_int_max(height)},
+		{},
+		{}};
+
+	vec3_set(&resize.pointer, std::round(pos.x), std::round(pos.y), 0.0f);
+	if (stretchGroup) {
+		vec3_transform(&resize.pointer, &resize.pointer, &invGroupTransform);
+	}
+	vec3_transform(&resize.pointer, &resize.pointer, &screenToItem);
+
+	obs_sceneitem_get_box_scale(stretchItem, &stretchItemSize);
+	if (obs_sceneitem_get_bounds_type(stretchItem) == OBS_BOUNDS_NONE) {
+		obs_sceneitem_get_scale(stretchItem, &resize.scale);
+	} else {
+		/* Bounded items need their box resized along with the browser viewport. */
+		resize.scale.x = stretchItemSize.x /
+				 std::max(1.0, double(resize.width.initial) - startCrop.left - startCrop.right);
+		resize.scale.y = stretchItemSize.y /
+				 std::max(1.0, double(resize.height.initial) - startCrop.top - startCrop.bottom);
+	}
+	browserResize = std::move(resize);
+}
+
 void OBSBasicPreview::keyPressEvent(QKeyEvent *event)
 {
 	if (!IsFixedScaling() || event->isAutoRepeat()) {
@@ -613,6 +663,11 @@ void OBSBasicPreview::wheelEvent(QWheelEvent *event)
 
 void OBSBasicPreview::mousePressEvent(QMouseEvent *event)
 {
+	if (browserResize && event->button() != Qt::LeftButton) {
+		OBSQTDisplay::mousePressEvent(event);
+		return;
+	}
+
 	QPointF pos = event->position();
 
 	if (scrollMode && IsFixedScaling() && event->button() == Qt::LeftButton) {
@@ -676,6 +731,11 @@ void OBSBasicPreview::mousePressEvent(QMouseEvent *event)
 	vec2_divf(&startPos, &startPos, main->previewScale / pixelRatio);
 	startPos.x = std::round(startPos.x);
 	startPos.y = std::round(startPos.y);
+
+	if (event->button() == Qt::LeftButton && ctrlDown && shiftDown && !altDown &&
+	    stretchHandle != ItemHandle::None && stretchHandle != ItemHandle::Rot) {
+		BeginBrowserResize(GetMouseEventPos(event));
+	}
 
 	mouseOverItems = SelectedAtPos(startPos);
 	vec2_zero(&lastMoveOffset);
@@ -794,13 +854,52 @@ void OBSBasicPreview::ProcessClick(const vec2 &pos)
 	}
 }
 
+bool OBSBasicPreview::SaveBrowserResizeState(obs_data_t *before, obs_data_t *after)
+{
+	const BrowserResize &resize = *browserResize;
+	OBSDataAutoRelease settings = obs_source_get_settings(resize.source);
+	OBSDataAutoRelease oldSize = obs_data_create();
+	OBSDataAutoRelease newSize = obs_data_create();
+	uint32_t flags = (uint32_t)stretchHandle;
+
+	auto saveDimension = [&](const char *key, long long initial) {
+		long long value = obs_data_get_int(settings, key);
+		if (value == initial) {
+			return false;
+		}
+		obs_data_set_int(oldSize, key, initial);
+		obs_data_set_int(newSize, key, value);
+		return true;
+	};
+	bool widthChanged = (flags & (ITEM_LEFT | ITEM_RIGHT)) && saveDimension("width", resize.width.initial);
+	bool heightChanged = (flags & (ITEM_TOP | ITEM_BOTTOM)) && saveDimension("height", resize.height.initial);
+	if (!widthChanged && !heightChanged) {
+		return false;
+	}
+
+	const char *uuid = obs_source_get_uuid(resize.source);
+	const char *sceneUuid = obs_source_get_uuid(OBSBasic::Get()->GetCurrentSceneSource());
+	obs_data_set_string(before, "scene_uuid", sceneUuid);
+	obs_data_set_string(after, "scene_uuid", sceneUuid);
+	obs_data_set_string(before, "browser_source_uuid", uuid);
+	obs_data_set_string(after, "browser_source_uuid", uuid);
+	obs_data_set_obj(before, "browser_size", oldSize);
+	obs_data_set_obj(after, "browser_size", newSize);
+	return true;
+}
+
 void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 {
+	if (browserResize && event->button() != Qt::LeftButton) {
+		OBSQTDisplay::mouseReleaseEvent(event);
+		return;
+	}
+
 	if (scrollMode) {
 		setCursor(Qt::OpenHandCursor);
 	}
 
-	if (locked) {
+	if (locked && !browserResize) {
 		OBSQTDisplay::mouseReleaseEvent(event);
 		return;
 	}
@@ -809,7 +908,7 @@ void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 	if (mouseDown) {
 		vec2 pos = GetMouseEventPos(event);
 
-		if (!mouseMoved) {
+		if (!mouseMoved && !locked) {
 			ProcessClick(pos);
 		}
 
@@ -865,23 +964,46 @@ void OBSBasicPreview::mouseReleaseEvent(QMouseEvent *event)
 	OBSDataAutoRelease rwrapper = obs_scene_save_transform_states(main->GetCurrentScene(), true);
 
 	auto undo_redo = [](const std::string &data) {
+		OBSBasic *main = OBSBasic::Get();
 		OBSDataAutoRelease dat = obs_data_create_from_json(data.c_str());
 		OBSSourceAutoRelease source = obs_get_source_by_uuid(obs_data_get_string(dat, "scene_uuid"));
-		OBSBasic::Get()->SetCurrentScene(source.Get(), true);
+		main->SetCurrentScene(source.Get(), true);
+
+		OBSDataAutoRelease size = obs_data_get_obj(dat, "browser_size");
+		if (size) {
+			OBSSourceAutoRelease browser =
+				obs_get_source_by_uuid(obs_data_get_string(dat, "browser_source_uuid"));
+			if (browser) {
+				obs_source_update(browser, size);
+				obs_source_update_properties(browser);
+			}
+		}
 
 		obs_scene_load_transform_states(data.c_str());
+		if (size) {
+			main->SaveProject();
+		}
 	};
 
 	if (wrapper && rwrapper) {
+		bool browserChanged = browserResize && changed && SaveBrowserResizeState(wrapper, rwrapper);
 		std::string undo_data(obs_data_get_json(wrapper));
 		std::string redo_data(obs_data_get_json(rwrapper));
 		if (changed && undo_data.compare(redo_data) != 0) {
-			main->undo_s.add_action(
-				QTStr("Undo.Transform").arg(obs_source_get_name(main->GetCurrentSceneSource())),
-				undo_redo, undo_redo, undo_data, redo_data);
+			QString action =
+				browserChanged
+					? QTStr("Undo.Properties").arg(obs_source_get_name(browserResize->source))
+					: QTStr("Undo.Transform")
+						  .arg(obs_source_get_name(main->GetCurrentSceneSource()));
+			main->undo_s.add_action(action, undo_redo, undo_redo, undo_data, redo_data);
+		}
+		if (browserChanged) {
+			obs_source_update_properties(browserResize->source);
+			main->SaveProject();
 		}
 	}
 
+	browserResize.reset();
 	wrapper = nullptr;
 }
 
@@ -1665,6 +1787,74 @@ void OBSBasicPreview::StretchItem(const vec2 &pos)
 	obs_sceneitem_set_pos(stretchItem, &newPos);
 }
 
+void OBSBasicPreview::ResizeBrowserItem(const vec2 &pos)
+{
+	const BrowserResize &resize = *browserResize;
+	vec3 pointer;
+	vec3_set(&pointer, pos.x, pos.y, 0.0f);
+	vec3_transform(&pointer, &pointer, &screenToItem);
+	vec3_sub(&pointer, &pointer, &resize.pointer);
+
+	vec3 tl, br;
+	vec3_zero(&tl);
+	vec3_set(&br, stretchItemSize.x, stretchItemSize.y, 0.0f);
+	const vec3 startAnchor = CalculateStretchPos(tl, br);
+	uint32_t flags = (uint32_t)stretchHandle;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(resize.source);
+	OBSDataAutoRelease update;
+	auto resizeAxis = [&](const char *key, const BrowserDimension &dimension, long long crop, float movement,
+			      float scale, bool leading, float &edge) {
+		long long minimum = std::max<long long>(dimension.minimum, crop + 1);
+		if (!std::isfinite(movement) || !std::isfinite(scale) || scale == 0.0f || minimum > dimension.maximum) {
+			return;
+		}
+
+		float direction = leading ? -1.0f : 1.0f;
+		double wanted = double(dimension.initial) + direction * double(movement) / scale;
+		long long size = movement == 0.0f
+					 ? dimension.initial
+					 : std::llround(std::clamp(wanted, double(minimum), double(dimension.maximum)));
+		edge += direction * float(double(size) - double(dimension.initial)) * scale;
+		if (size != obs_data_get_int(settings, key)) {
+			if (!update) {
+				update = obs_data_create();
+			}
+			obs_data_set_int(update, key, size);
+		}
+	};
+	if (flags & (ITEM_LEFT | ITEM_RIGHT)) {
+		bool left = flags & ITEM_LEFT;
+		resizeAxis("width", resize.width, (long long)startCrop.left + startCrop.right, pointer.x,
+			   resize.scale.x, left, left ? tl.x : br.x);
+	}
+	if (flags & (ITEM_TOP | ITEM_BOTTOM)) {
+		bool top = flags & ITEM_TOP;
+		resizeAxis("height", resize.height, (long long)startCrop.top + startCrop.bottom, pointer.y,
+			   resize.scale.y, top, top ? tl.y : br.y);
+	}
+	if (!update) {
+		return;
+	}
+
+	/* Keep the opposite edge fixed when the item is rotated or aligned away from that edge. */
+	const vec3 anchor = CalculateStretchPos(tl, br);
+	vec2 offset, newPos;
+	vec2_set(&offset, anchor.x - startAnchor.x, anchor.y - startAnchor.y);
+	RotatePos(&offset, RAD(obs_sceneitem_get_rot(stretchItem)));
+	vec2_add(&newPos, &startItemPos, &offset);
+
+	obs_source_update(resize.source, update);
+	obs_sceneitem_defer_update_begin(stretchItem);
+	if (obs_sceneitem_get_bounds_type(stretchItem) != OBS_BOUNDS_NONE) {
+		vec2 bounds;
+		vec2_set(&bounds, br.x - tl.x, br.y - tl.y);
+		obs_sceneitem_set_bounds(stretchItem, &bounds);
+	}
+	obs_sceneitem_set_pos(stretchItem, &newPos);
+	obs_sceneitem_defer_update_end(stretchItem);
+}
+
 void OBSBasicPreview::RotateItem(const vec2 &pos)
 {
 	OBSBasic *main = OBSBasic::Get();
@@ -1772,6 +1962,8 @@ void OBSBasicPreview::mouseMoveEvent(QMouseEvent *event)
 				setCursor(Qt::ClosedHandCursor);
 			} else if (cropping) {
 				CropItem(pos);
+			} else if (browserResize) {
+				ResizeBrowserItem(pos);
 			} else {
 				StretchItem(pos);
 			}

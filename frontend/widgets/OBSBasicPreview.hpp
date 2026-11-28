@@ -5,6 +5,7 @@
 #include <graphics/matrix4.h>
 
 #include <mutex>
+#include <optional>
 
 #define ITEM_LEFT (1 << 0)
 #define ITEM_RIGHT (1 << 1)
@@ -49,6 +50,20 @@ class OBSBasicPreview : public OBSQTDisplay {
 	friend class SourceTreeItem;
 
 private:
+	struct BrowserDimension {
+		long long initial;
+		int minimum;
+		int maximum;
+	};
+
+	struct BrowserResize {
+		OBSSource source;
+		BrowserDimension width, height;
+		vec3 pointer;
+		vec2 scale;
+	};
+
+	std::optional<BrowserResize> browserResize;
 	obs_sceneitem_crop startCrop;
 	vec2 startItemPos;
 	vec2 cropSize;
@@ -111,6 +126,8 @@ private:
 	static vec3 GetSnapOffset(const vec3 &tl, const vec3 &br);
 
 	void GetStretchHandleData(const vec2 &pos, bool ignoreGroup);
+	void BeginBrowserResize(const vec2 &pos);
+	bool SaveBrowserResizeState(obs_data_t *before, obs_data_t *after);
 
 	void UpdateCursor(uint32_t &flags);
 
@@ -119,6 +136,7 @@ private:
 	vec3 CalculateStretchPos(const vec3 &tl, const vec3 &br);
 	void CropItem(const vec2 &pos);
 	void StretchItem(const vec2 &pos);
+	void ResizeBrowserItem(const vec2 &pos);
 	void RotateItem(const vec2 &pos);
 
 	static void SnapItemMovement(vec2 &offset);
